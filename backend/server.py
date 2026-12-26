@@ -146,6 +146,10 @@ async def current_user(authorization: Optional[str] = Header(default=None)) -> D
     session = await db.sessions.find_one({"token": token})
     if not session:
         raise HTTPException(401, "Invalid session")
+    expires_at = session.get("expires_at")
+    if expires_at and datetime.now(timezone.utc) >= expires_at:
+        await db.sessions.delete_one({"_id": session["_id"]})
+        raise HTTPException(401, "Session expired")
     user = await db.users.find_one({"id": session["user_id"]}, {"_id": 0})
     if not user:
         raise HTTPException(401, "User not found")
@@ -193,28 +197,39 @@ async def request_link(body: RequestLinkBody):
     await db.magic_links.insert_one({
         "token": token, "user_id": user_id, "email": email,
         "role": body.role, "created_at": now_iso(), "used": False,
+        "expires_at": datetime.now(timezone.utc) + timedelta(minutes=MAGIC_LINK_TTL_MINUTES),
     })
 
     link = f"{APP_BASE_URL}/verify?token={token}" if APP_BASE_URL else f"/verify?token={token}"
-    await send_email(
+    delivery = await send_email(
         to=email,
         subject="Your SRM Elective Backup sign-in link",
-        body=f"<p>Click below to sign in to SRM Elective Backup:</p><p><a href='{link}'>{link}</a></p>",
+        body=f"<p>Click below to sign in to SRM Elective Backup:</p><p><a href='{escape(link)}'>Sign in</a></p>",
     )
-    # Return the token in dev mode too, so the frontend can auto-follow when email is mocked.
-    return {"ok": True, "token": token, "email_sent": bool(RESEND_API_KEY)}
+    if delivery.get("error"):
+        await db.magic_links.delete_one({"token": token})
+        raise HTTPException(503, "Sign-in email could not be delivered. Please try again later.")
+    response = {"ok": True, "email_sent": not delivery.get("mocked", False)}
+    if delivery.get("mocked") and ENVIRONMENT != "production" and ALLOW_DEV_MAGIC_TOKEN_RESPONSE:
+        response["token"] = token
+    return response
 
 
 @api.post("/auth/verify")
 async def verify(body: VerifyBody):
-    link = await db.magic_links.find_one({"token": body.token})
-    if not link or link.get("used"):
+    now = datetime.now(timezone.utc)
+    link = await db.magic_links.find_one_and_update(
+        {"token": body.token, "used": False, "expires_at": {"$gt": now}},
+        {"$set": {"used": True, "used_at": now}},
+        return_document=True,
+    )
+    if not link:
         raise HTTPException(400, "Invalid or expired token")
-    await db.magic_links.update_one({"token": body.token}, {"$set": {"used": True}})
     session_token = make_id()
     await db.sessions.insert_one({
         "token": session_token, "user_id": link["user_id"],
-        "created_at": now_iso(),
+        "created_at": now,
+        "expires_at": now + timedelta(days=SESSION_TTL_DAYS),
     })
     user = await db.users.find_one({"id": link["user_id"]}, {"_id": 0})
     return {"session": session_token, "user": user}
