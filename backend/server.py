@@ -395,9 +395,11 @@ async def allocation_response(sub_id: str, body: AllocationResponseBody, user=De
 @api.get("/faculty/submissions")
 async def faculty_submissions(
     status: Optional[str] = Query(default=None),
-    _=Depends(require_role("faculty")),
+    faculty=Depends(require_role("faculty")),
 ):
-    q: Dict[str, Any] = {}
+    if not faculty.get("department"):
+        raise HTTPException(403, "Faculty department is not configured.")
+    q: Dict[str, Any] = {"department": faculty["department"]}
     if status:
         q["status"] = status
     subs = await db.submissions.find(q).sort("created_at", -1).to_list(500)
@@ -407,9 +409,11 @@ async def faculty_submissions(
 @api.get("/faculty/submissions/export")
 async def faculty_export(
     format: Literal["csv", "xlsx"] = "csv",
-    _=Depends(require_role("faculty")),
+    faculty=Depends(require_role("faculty")),
 ):
-    subs = await db.submissions.find({}).sort("created_at", -1).to_list(1000)
+    if not faculty.get("department"):
+        raise HTTPException(403, "Faculty department is not configured.")
+    subs = await db.submissions.find({"department": faculty["department"]}).sort("created_at", -1).to_list(1000)
     rows = []
     for s in subs:
         prof = s.get("professional") or {}
@@ -463,8 +467,8 @@ async def faculty_export(
 
 
 @api.get("/faculty/submissions/{sub_id}")
-async def faculty_submission_detail(sub_id: str, _=Depends(require_role("faculty"))):
-    sub = await db.submissions.find_one({"id": sub_id})
+async def faculty_submission_detail(sub_id: str, faculty=Depends(require_role("faculty"))):
+    sub = await db.submissions.find_one({"id": sub_id, "department": faculty.get("department")})
     if not sub:
         raise HTTPException(404, "Not found")
     return {"submission": submission_public(sub)}
@@ -493,9 +497,9 @@ async def faculty_allocate(sub_id: str, body: AllocationBody, faculty=Depends(re
         to=sub["email"],
         subject="Your elective allocation is ready",
         body=(
-            f"<p>Hi {sub.get('name') or 'Student'},</p>"
+            f"<p>Hi {escape(str(sub.get('name') or 'Student'))},</p>"
             f"<p>Your electives have been allocated.</p>"
-            f"<p><b>Professional:</b> {prof}<br/><b>Open:</b> {opn}</p>"
+            f"<p><b>Professional:</b> {escape(prof)}<br/><b>Open:</b> {escape(opn)}</p>"
             f"<p>Log in to accept or reject.</p>"
         ),
     )
