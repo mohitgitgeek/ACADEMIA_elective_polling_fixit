@@ -60,8 +60,10 @@ def make_id() -> str:
 async def send_email(to: str, subject: str, body: str) -> Dict[str, Any]:
     """Send email via Resend if configured; otherwise log (mocked)."""
     if not RESEND_API_KEY:
-        log.info("[MOCK EMAIL] To: %s | %s\n%s", to, subject, body)
-        return {"mocked": True}
+        if ENVIRONMENT != "production":
+            log.info("[MOCK EMAIL] To: %s | %s\n%s", to, subject, body)
+            return {"mocked": True}
+        return {"error": "Email delivery is not configured."}
     try:
         import requests
         r = requests.post(
@@ -70,10 +72,13 @@ async def send_email(to: str, subject: str, body: str) -> Dict[str, Any]:
             json={"from": FROM_EMAIL, "to": [to], "subject": subject, "html": body},
             timeout=8,
         )
-        return {"status": r.status_code, "body": r.text}
-    except Exception as e:
-        log.warning("Email send failed: %s", e)
-        return {"error": str(e)}
+        if not r.ok:
+            log.warning("Email provider rejected message: status=%s", r.status_code)
+            return {"error": f"Email provider returned HTTP {r.status_code}."}
+        return {"status": r.status_code}
+    except Exception:
+        log.exception("Email send failed")
+        return {"error": "Email delivery failed."}
 
 
 # ---------------------------------------------------------------------------
