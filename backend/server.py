@@ -319,6 +319,23 @@ async def submit_preferences(sub_id: str, body: PreferencesBody, user=Depends(re
         raise HTTPException(400, "Timer has not elapsed yet")
     if sub["status"] not in ("timer", "awaiting_preferences"):
         raise HTTPException(400, "Submission already submitted")
+    def validate_category(category, required):
+        if category is None:
+            if required:
+                raise HTTPException(422, "Preferences are required for each selected elective category")
+            return None
+        if category.count != len(category.preferences):
+            raise HTTPException(422, "Elective count must match the number of preference lists")
+        for choices in category.preferences:
+            if len(choices) != 3 or any(not str(choice).strip() for choice in choices):
+                raise HTTPException(422, "Each elective must have exactly three non-empty ranked preferences")
+            if len(set(choices)) != len(choices):
+                raise HTTPException(422, "Ranked preferences must be distinct")
+        return category.model_dump()
+    professional = validate_category(body.professional, body.professional is not None)
+    open_category = validate_category(body.open, body.open is not None)
+    if body.elective_status == "partial" and professional is None and open_category is None:
+        raise HTTPException(422, "Select at least one elective category")
 
     update: Dict[str, Any] = {
         "elective_status": body.elective_status,
@@ -331,10 +348,15 @@ async def submit_preferences(sub_id: str, body: PreferencesBody, user=Depends(re
         update["open"] = None
     else:
         update["status"] = "submitted"
-        update["professional"] = body.professional.model_dump() if body.professional else None
-        update["open"] = body.open.model_dump() if body.open else None
+        update["professional"] = professional
+        update["open"] = open_category
 
-    await db.submissions.update_one({"id": sub_id}, {"$set": update})
+    result = await db.submissions.update_one(
+        {"id": sub_id, "student_id": user["id"], "status": {"$in": ["timer", "awaiting_preferences"]}},
+        {"$set": update},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(409, "Submission was already updated. Refresh and try again.")
     fresh = await db.submissions.find_one({"id": sub_id})
     return {"submission": submission_public(fresh)}
 
@@ -347,10 +369,15 @@ async def allocation_response(sub_id: str, body: AllocationResponseBody, user=De
     if sub["status"] != "allocated":
         raise HTTPException(400, "No allocation to respond to")
     new_status = "accepted" if body.action == "accept" else "rejected"
-    await db.submissions.update_one({"id": sub_id}, {"$set": {
-        "status": new_status,
-        "student_response": {"action": body.action, "reason": body.reason, "at": now_iso()},
-    }})
+    result = await db.submissions.update_one(
+        {"id": sub_id, "student_id": user["id"], "status": "allocated"},
+        {"$set": {
+            "status": new_status,
+            "student_response": {"action": body.action, "reason": body.reason, "at": now_iso()},
+        }},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(409, "Allocation response already recorded. Refresh the page.")
     # If rejected, mark it available for re-allocation (faculty will see status=rejected).
     fresh = await db.submissions.find_one({"id": sub_id})
     return {"submission": submission_public(fresh)}
