@@ -18,6 +18,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
 from typing import Optional, List, Literal, Dict, Any
 from datetime import datetime, timezone, timedelta
+from html import escape
 import pandas as pd
 
 from srm_academia import import_student, AcademiaError
@@ -30,6 +31,10 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
 
 TIMER_MINUTES = int(os.environ.get("TIMER_MINUTES", "30"))
+MAGIC_LINK_TTL_MINUTES = int(os.environ.get("MAGIC_LINK_TTL_MINUTES", "15"))
+SESSION_TTL_DAYS = int(os.environ.get("SESSION_TTL_DAYS", "7"))
+ALLOW_DEV_MAGIC_TOKEN_RESPONSE = os.environ.get("ALLOW_DEV_MAGIC_TOKEN_RESPONSE", "false").lower() == "true"
+ENVIRONMENT = os.environ.get("ENVIRONMENT", "production").lower()
 APP_BASE_URL = os.environ.get("APP_BASE_URL", "")  # optional, used for magic link display
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "onboarding@resend.dev")
