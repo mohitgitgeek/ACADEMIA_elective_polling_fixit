@@ -147,6 +147,13 @@ async def current_user(authorization: Optional[str] = Header(default=None)) -> D
     if not session:
         raise HTTPException(401, "Invalid session")
     expires_at = session.get("expires_at")
+    if expires_at is None and session.get("created_at"):
+        created_at = session["created_at"]
+        if isinstance(created_at, str):
+            created_at = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        expires_at = created_at + timedelta(days=SESSION_TTL_DAYS)
     if expires_at and datetime.now(timezone.utc) >= expires_at:
         await db.sessions.delete_one({"_id": session["_id"]})
         raise HTTPException(401, "Session expired")
