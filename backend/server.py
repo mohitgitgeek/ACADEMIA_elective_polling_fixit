@@ -183,11 +183,17 @@ async def root():
 async def request_link(body: RequestLinkBody):
     email = body.email.lower()
     if body.role == "faculty":
-        allowed_faculty = {value.strip().lower() for value in os.environ.get("FACULTY_EMAIL_ALLOWLIST", "").split(",") if value.strip()}
-        if email not in allowed_faculty:
+        faculty_departments = {}
+        for entry in os.environ.get("FACULTY_EMAIL_DEPARTMENTS", "").split(","):
+            if ":" in entry:
+                faculty_email, faculty_department = entry.split(":", 1)
+                if faculty_email.strip() and faculty_department.strip():
+                    faculty_departments[faculty_email.strip().lower()] = faculty_department.strip()
+        if email not in faculty_departments:
             raise HTTPException(403, "This email is not authorized for faculty access.")
-        if not body.faculty_id or not body.department:
-            raise HTTPException(422, "Faculty ID and department are required.")
+        if not body.faculty_id:
+            raise HTTPException(422, "Faculty ID is required.")
+        body.department = faculty_departments[email]
     existing = await db.users.find_one({"email": email, "role": body.role})
     if existing:
         user_id = existing["id"]
