@@ -476,19 +476,24 @@ async def faculty_submission_detail(sub_id: str, faculty=Depends(require_role("f
 
 @api.post("/faculty/submissions/{sub_id}/allocate")
 async def faculty_allocate(sub_id: str, body: AllocationBody, faculty=Depends(require_role("faculty"))):
-    sub = await db.submissions.find_one({"id": sub_id})
+    sub = await db.submissions.find_one({"id": sub_id, "department": faculty.get("department")})
     if not sub:
         raise HTTPException(404, "Not found")
     if sub["status"] not in ("submitted", "rejected"):
         raise HTTPException(400, "Cannot allocate for this status")
-    await db.submissions.update_one({"id": sub_id}, {"$set": {
-        "allocations": {"professional": body.professional, "open": body.open},
-        "faculty_note": body.faculty_note,
-        "allocated_by": faculty["email"],
-        "allocated_at": now_iso(),
-        "status": "allocated",
-        "student_response": None,
-    }})
+    result = await db.submissions.update_one(
+        {"id": sub_id, "department": faculty.get("department"), "status": {"$in": ["submitted", "rejected"]}},
+        {"$set": {
+            "allocations": {"professional": body.professional, "open": body.open},
+            "faculty_note": body.faculty_note,
+            "allocated_by": faculty["email"],
+            "allocated_at": now_iso(),
+            "status": "allocated",
+            "student_response": None,
+        }},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(409, "Submission was allocated by another faculty member. Refresh the page.")
 
     # Notify student
     prof = ", ".join(body.professional) or "—"
