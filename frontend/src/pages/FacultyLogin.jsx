@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "@/lib/api";
-import { setSession } from "@/lib/auth";
 import Header from "@/components/Header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,11 +21,9 @@ export default function FacultyLogin() {
     }
     setBusy(true);
     try {
-      const link = await api.post("/auth/request-link", { ...form, role: "faculty" });
-      const verify = await api.post("/auth/verify", { token: link.data.token });
-      setSession({ token: verify.data.session, user: verify.data.user });
-      toast.success("Signed in.");
-      nav("/faculty/dashboard");
+      await api.post("/auth/request-link", { ...form, role: "faculty" });
+      toast.success("Sign-in link sent. Open it from your SRM faculty email.");
+      nav("/");
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Sign-in failed");
     } finally { setBusy(false); }
@@ -44,7 +41,7 @@ export default function FacultyLogin() {
           Review student submissions.
         </h1>
         <p className="mt-4 text-[var(--text-secondary)]">
-          Enter your SRM faculty email and ID. We'll create a session immediately (email-link flow is mocked in this build).
+          Enter your SRM faculty details. A single-use sign-in link will be sent to your email.
         </p>
 
         <form onSubmit={submit} className="mt-10 space-y-5 border border-[var(--border-default)] bg-white p-8">
