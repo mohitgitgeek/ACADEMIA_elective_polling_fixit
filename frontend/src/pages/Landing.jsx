@@ -2,7 +2,6 @@ import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import { api } from "@/lib/api";
-import { setSession } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -63,18 +62,9 @@ export default function Landing() {
     }
     setLoading(true);
     try {
-      // 1) Request magic link
-      const linkRes = await api.post("/auth/request-link", {
-        ...form,
-        role: "student",
-      });
-      // 2) Verify magic link (mocked email flow — auto-follow)
-      const verifyRes = await api.post("/auth/verify", { token: linkRes.data.token });
-      setSession({ token: verifyRes.data.session, user: verifyRes.data.user });
-      // 3) Start the submission timer
-      await api.post("/submissions/start");
-      toast.success("Timer started. We'll ping you at the 31st minute.");
-      nav("/student/dashboard");
+      await api.post("/auth/request-link", { ...form, role: "student" });
+      toast.success("Sign-in link sent. Open the link in your SRM email to start your timer.");
+      setOpen(false);
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Could not start. Try again.");
     } finally {

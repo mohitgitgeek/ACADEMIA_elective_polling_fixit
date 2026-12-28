@@ -18,6 +18,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
 from typing import Optional, List, Literal, Dict, Any
 from datetime import datetime, timezone, timedelta
+from html import escape
 import pandas as pd
 
 from srm_academia import import_student, AcademiaError
@@ -30,6 +31,10 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
 
 TIMER_MINUTES = int(os.environ.get("TIMER_MINUTES", "30"))
+MAGIC_LINK_TTL_MINUTES = int(os.environ.get("MAGIC_LINK_TTL_MINUTES", "15"))
+SESSION_TTL_DAYS = int(os.environ.get("SESSION_TTL_DAYS", "7"))
+ALLOW_DEV_MAGIC_TOKEN_RESPONSE = os.environ.get("ALLOW_DEV_MAGIC_TOKEN_RESPONSE", "false").lower() == "true"
+ENVIRONMENT = os.environ.get("ENVIRONMENT", "production").lower()
 APP_BASE_URL = os.environ.get("APP_BASE_URL", "")  # optional, used for magic link display
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "onboarding@resend.dev")
@@ -55,8 +60,10 @@ def make_id() -> str:
 async def send_email(to: str, subject: str, body: str) -> Dict[str, Any]:
     """Send email via Resend if configured; otherwise log (mocked)."""
     if not RESEND_API_KEY:
-        log.info("[MOCK EMAIL] To: %s | %s\n%s", to, subject, body)
-        return {"mocked": True}
+        if ENVIRONMENT != "production":
+            log.info("[MOCK EMAIL] To: %s | %s\n%s", to, subject, body)
+            return {"mocked": True}
+        return {"error": "Email delivery is not configured."}
     try:
         import requests
         r = requests.post(
@@ -65,10 +72,13 @@ async def send_email(to: str, subject: str, body: str) -> Dict[str, Any]:
             json={"from": FROM_EMAIL, "to": [to], "subject": subject, "html": body},
             timeout=8,
         )
-        return {"status": r.status_code, "body": r.text}
-    except Exception as e:
-        log.warning("Email send failed: %s", e)
-        return {"error": str(e)}
+        if not r.ok:
+            log.warning("Email provider rejected message: status=%s", r.status_code)
+            return {"error": f"Email provider returned HTTP {r.status_code}."}
+        return {"status": r.status_code}
+    except Exception:
+        log.exception("Email send failed")
+        return {"error": "Email delivery failed."}
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +146,17 @@ async def current_user(authorization: Optional[str] = Header(default=None)) -> D
     session = await db.sessions.find_one({"token": token})
     if not session:
         raise HTTPException(401, "Invalid session")
+    expires_at = session.get("expires_at")
+    if expires_at is None and session.get("created_at"):
+        created_at = session["created_at"]
+        if isinstance(created_at, str):
+            created_at = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        expires_at = created_at + timedelta(days=SESSION_TTL_DAYS)
+    if expires_at and datetime.now(timezone.utc) >= expires_at:
+        await db.sessions.delete_one({"_id": session["_id"]})
+        raise HTTPException(401, "Session expired")
     user = await db.users.find_one({"id": session["user_id"]}, {"_id": 0})
     if not user:
         raise HTTPException(401, "User not found")
@@ -161,6 +182,18 @@ async def root():
 @api.post("/auth/request-link")
 async def request_link(body: RequestLinkBody):
     email = body.email.lower()
+    if body.role == "faculty":
+        faculty_departments = {}
+        for entry in os.environ.get("FACULTY_EMAIL_DEPARTMENTS", "").split(","):
+            if ":" in entry:
+                faculty_email, faculty_department = entry.split(":", 1)
+                if faculty_email.strip() and faculty_department.strip():
+                    faculty_departments[faculty_email.strip().lower()] = faculty_department.strip()
+        if email not in faculty_departments:
+            raise HTTPException(403, "This email is not authorized for faculty access.")
+        if not body.faculty_id:
+            raise HTTPException(422, "Faculty ID is required.")
+        body.department = faculty_departments[email]
     existing = await db.users.find_one({"email": email, "role": body.role})
     if existing:
         user_id = existing["id"]
@@ -183,28 +216,39 @@ async def request_link(body: RequestLinkBody):
     await db.magic_links.insert_one({
         "token": token, "user_id": user_id, "email": email,
         "role": body.role, "created_at": now_iso(), "used": False,
+        "expires_at": datetime.now(timezone.utc) + timedelta(minutes=MAGIC_LINK_TTL_MINUTES),
     })
 
     link = f"{APP_BASE_URL}/verify?token={token}" if APP_BASE_URL else f"/verify?token={token}"
-    await send_email(
+    delivery = await send_email(
         to=email,
         subject="Your SRM Elective Backup sign-in link",
-        body=f"<p>Click below to sign in to SRM Elective Backup:</p><p><a href='{link}'>{link}</a></p>",
+        body=f"<p>Click below to sign in to SRM Elective Backup:</p><p><a href='{escape(link)}'>Sign in</a></p>",
     )
-    # Return the token in dev mode too, so the frontend can auto-follow when email is mocked.
-    return {"ok": True, "token": token, "email_sent": bool(RESEND_API_KEY)}
+    if delivery.get("error"):
+        await db.magic_links.delete_one({"token": token})
+        raise HTTPException(503, "Sign-in email could not be delivered. Please try again later.")
+    response = {"ok": True, "email_sent": not delivery.get("mocked", False)}
+    if delivery.get("mocked") and ENVIRONMENT != "production" and ALLOW_DEV_MAGIC_TOKEN_RESPONSE:
+        response["token"] = token
+    return response
 
 
 @api.post("/auth/verify")
 async def verify(body: VerifyBody):
-    link = await db.magic_links.find_one({"token": body.token})
-    if not link or link.get("used"):
+    now = datetime.now(timezone.utc)
+    link = await db.magic_links.find_one_and_update(
+        {"token": body.token, "used": False, "expires_at": {"$gt": now}},
+        {"$set": {"used": True, "used_at": now}},
+        return_document=True,
+    )
+    if not link:
         raise HTTPException(400, "Invalid or expired token")
-    await db.magic_links.update_one({"token": body.token}, {"$set": {"used": True}})
     session_token = make_id()
     await db.sessions.insert_one({
         "token": session_token, "user_id": link["user_id"],
-        "created_at": now_iso(),
+        "created_at": now,
+        "expires_at": now + timedelta(days=SESSION_TTL_DAYS),
     })
     user = await db.users.find_one({"id": link["user_id"]}, {"_id": 0})
     return {"session": session_token, "user": user}
@@ -294,6 +338,23 @@ async def submit_preferences(sub_id: str, body: PreferencesBody, user=Depends(re
         raise HTTPException(400, "Timer has not elapsed yet")
     if sub["status"] not in ("timer", "awaiting_preferences"):
         raise HTTPException(400, "Submission already submitted")
+    def validate_category(category, required):
+        if category is None:
+            if required:
+                raise HTTPException(422, "Preferences are required for each selected elective category")
+            return None
+        if category.count != len(category.preferences):
+            raise HTTPException(422, "Elective count must match the number of preference lists")
+        for choices in category.preferences:
+            if len(choices) != 3 or any(not str(choice).strip() for choice in choices):
+                raise HTTPException(422, "Each elective must have exactly three non-empty ranked preferences")
+            if len(set(choices)) != len(choices):
+                raise HTTPException(422, "Ranked preferences must be distinct")
+        return category.model_dump()
+    professional = validate_category(body.professional, body.professional is not None)
+    open_category = validate_category(body.open, body.open is not None)
+    if body.elective_status == "partial" and professional is None and open_category is None:
+        raise HTTPException(422, "Select at least one elective category")
 
     update: Dict[str, Any] = {
         "elective_status": body.elective_status,
@@ -306,10 +367,15 @@ async def submit_preferences(sub_id: str, body: PreferencesBody, user=Depends(re
         update["open"] = None
     else:
         update["status"] = "submitted"
-        update["professional"] = body.professional.model_dump() if body.professional else None
-        update["open"] = body.open.model_dump() if body.open else None
+        update["professional"] = professional
+        update["open"] = open_category
 
-    await db.submissions.update_one({"id": sub_id}, {"$set": update})
+    result = await db.submissions.update_one(
+        {"id": sub_id, "student_id": user["id"], "status": {"$in": ["timer", "awaiting_preferences"]}},
+        {"$set": update},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(409, "Submission was already updated. Refresh and try again.")
     fresh = await db.submissions.find_one({"id": sub_id})
     return {"submission": submission_public(fresh)}
 
@@ -322,10 +388,15 @@ async def allocation_response(sub_id: str, body: AllocationResponseBody, user=De
     if sub["status"] != "allocated":
         raise HTTPException(400, "No allocation to respond to")
     new_status = "accepted" if body.action == "accept" else "rejected"
-    await db.submissions.update_one({"id": sub_id}, {"$set": {
-        "status": new_status,
-        "student_response": {"action": body.action, "reason": body.reason, "at": now_iso()},
-    }})
+    result = await db.submissions.update_one(
+        {"id": sub_id, "student_id": user["id"], "status": "allocated"},
+        {"$set": {
+            "status": new_status,
+            "student_response": {"action": body.action, "reason": body.reason, "at": now_iso()},
+        }},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(409, "Allocation response already recorded. Refresh the page.")
     # If rejected, mark it available for re-allocation (faculty will see status=rejected).
     fresh = await db.submissions.find_one({"id": sub_id})
     return {"submission": submission_public(fresh)}
@@ -337,9 +408,11 @@ async def allocation_response(sub_id: str, body: AllocationResponseBody, user=De
 @api.get("/faculty/submissions")
 async def faculty_submissions(
     status: Optional[str] = Query(default=None),
-    _=Depends(require_role("faculty")),
+    faculty=Depends(require_role("faculty")),
 ):
-    q: Dict[str, Any] = {}
+    if not faculty.get("department"):
+        raise HTTPException(403, "Faculty department is not configured.")
+    q: Dict[str, Any] = {"department": faculty["department"]}
     if status:
         q["status"] = status
     subs = await db.submissions.find(q).sort("created_at", -1).to_list(500)
@@ -349,9 +422,11 @@ async def faculty_submissions(
 @api.get("/faculty/submissions/export")
 async def faculty_export(
     format: Literal["csv", "xlsx"] = "csv",
-    _=Depends(require_role("faculty")),
+    faculty=Depends(require_role("faculty")),
 ):
-    subs = await db.submissions.find({}).sort("created_at", -1).to_list(1000)
+    if not faculty.get("department"):
+        raise HTTPException(403, "Faculty department is not configured.")
+    subs = await db.submissions.find({"department": faculty["department"]}).sort("created_at", -1).to_list(1000)
     rows = []
     for s in subs:
         prof = s.get("professional") or {}
@@ -405,8 +480,8 @@ async def faculty_export(
 
 
 @api.get("/faculty/submissions/{sub_id}")
-async def faculty_submission_detail(sub_id: str, _=Depends(require_role("faculty"))):
-    sub = await db.submissions.find_one({"id": sub_id})
+async def faculty_submission_detail(sub_id: str, faculty=Depends(require_role("faculty"))):
+    sub = await db.submissions.find_one({"id": sub_id, "department": faculty.get("department")})
     if not sub:
         raise HTTPException(404, "Not found")
     return {"submission": submission_public(sub)}
@@ -414,19 +489,24 @@ async def faculty_submission_detail(sub_id: str, _=Depends(require_role("faculty
 
 @api.post("/faculty/submissions/{sub_id}/allocate")
 async def faculty_allocate(sub_id: str, body: AllocationBody, faculty=Depends(require_role("faculty"))):
-    sub = await db.submissions.find_one({"id": sub_id})
+    sub = await db.submissions.find_one({"id": sub_id, "department": faculty.get("department")})
     if not sub:
         raise HTTPException(404, "Not found")
     if sub["status"] not in ("submitted", "rejected"):
         raise HTTPException(400, "Cannot allocate for this status")
-    await db.submissions.update_one({"id": sub_id}, {"$set": {
-        "allocations": {"professional": body.professional, "open": body.open},
-        "faculty_note": body.faculty_note,
-        "allocated_by": faculty["email"],
-        "allocated_at": now_iso(),
-        "status": "allocated",
-        "student_response": None,
-    }})
+    result = await db.submissions.update_one(
+        {"id": sub_id, "department": faculty.get("department"), "status": {"$in": ["submitted", "rejected"]}},
+        {"$set": {
+            "allocations": {"professional": body.professional, "open": body.open},
+            "faculty_note": body.faculty_note,
+            "allocated_by": faculty["email"],
+            "allocated_at": now_iso(),
+            "status": "allocated",
+            "student_response": None,
+        }},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(409, "Submission was allocated by another faculty member. Refresh the page.")
 
     # Notify student
     prof = ", ".join(body.professional) or "—"
@@ -435,9 +515,9 @@ async def faculty_allocate(sub_id: str, body: AllocationBody, faculty=Depends(re
         to=sub["email"],
         subject="Your elective allocation is ready",
         body=(
-            f"<p>Hi {sub.get('name') or 'Student'},</p>"
+            f"<p>Hi {escape(str(sub.get('name') or 'Student'))},</p>"
             f"<p>Your electives have been allocated.</p>"
-            f"<p><b>Professional:</b> {prof}<br/><b>Open:</b> {opn}</p>"
+            f"<p><b>Professional:</b> {escape(prof)}<br/><b>Open:</b> {escape(opn)}</p>"
             f"<p>Log in to accept or reject.</p>"
         ),
     )
